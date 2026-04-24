@@ -1,0 +1,107 @@
+name: GPU Image Processing CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  IMAGE_NAME: gpu-imgproc
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  # ── 1. Build & unit-test (CPU-only runner, compile only) ──────────────────
+  build:
+    name: Compile CUDA kernels
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA toolkit (nvcc)
+        uses: Jimver/cuda-toolkit@v0.2.14
+        with:
+          cuda: '12.3.0'
+          method: network
+          sub-packages: '["nvcc"]'
+
+      - name: Compile merge
+        run: nvcc merge.cu -O3 -arch=sm_75 -o merge
+
+      - name: Compile mosaic
+        run: nvcc mosaic.cu -O3 -arch=sm_75 -o mosaic
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuda-binaries
+          path: |
+            merge
+            mosaic
+
+  # ── 2. GPU integration tests (self-hosted GPU runner) ─────────────────────
+  gpu-test:
+    name: GPU integration tests
+    needs: build
+    runs-on: [self-hosted, gpu]   # tag your GPU runner accordingly
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: cuda-binaries
+
+      - name: Make executables
+        run: chmod +x merge mosaic
+
+      - name: Smoke-test merge (throughput ≥ 500 MPixels/s)
+        run: |
+          OUTPUT=$(./merge tests/sample_a.jpg tests/sample_b.jpg /tmp/merge_out 2>&1)
+          echo "$OUTPUT"
+          THROUGHPUT=$(echo "$OUTPUT" | grep -oP '[\d.]+(?= MPixels/s)')
+          echo "Throughput: $THROUGHPUT MPixels/s"
+          python3 -c "
+          t = float('$THROUGHPUT')
+          assert t >= 500, f'Throughput {t} MPixels/s below 500 target'
+          print(f'PASS – {t:.1f} MPixels/s')
+          "
+
+      - name: Smoke-test mosaic
+        run: |
+          ./mosaic tests/sample_a.jpg /tmp/mosaic_out
+          test -f /tmp/mosaic_out.png && echo "PASS – output file exists"
+
+  # ── 3. Docker build & push (main branch only) ─────────────────────────────
+  docker:
+    name: Build & push Docker image
+    needs: gpu-test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
